@@ -8,20 +8,21 @@
 # Part of cc-tools: https://github.com/caezium/cc-tools
 set -euo pipefail
 
-VERSION="0.2.2"
+VERSION="0.3.0"
 
 # name|description  (names are the actual commands on PATH)
 TOOLS=(
   "cc-session|persistent tmux Claude Code sessions (interactive picker)"
   "cc-remote|drive Claude Code on a remote host over SSH"
   "ccron|manage the cron jobs Claude schedules for itself"
+  "cc-threads|browse saved Code conversations and continue in Codex or T3"
 )
 
 list() { printf '%s\n' "${TOOLS[@]}" | awk -F'|' '{printf "  %-12s %s\n",$1,$2}'; }
 
 run() {  # $1 = tool name (with or without cc- prefix), rest = args
   local t="$1"; shift || true
-  case "$t" in cc-*) ;; session|remote) t="cc-$t" ;; cron) t="ccron" ;; *) t="$t" ;; esac
+  case "$t" in cc-*) ;; session|remote|threads) t="cc-$t" ;; cron) t="ccron" ;; *) t="$t" ;; esac
   command -v "$t" >/dev/null 2>&1 || { echo "cc-tools: '$t' not found on PATH" >&2; exit 1; }
   exec "$t" "$@"
 }
@@ -45,6 +46,6 @@ case "${1:-}" in
       [ "$n" -ge 1 ] && [ "$n" -le "${#TOOLS[@]}" ] && line="${TOOLS[$((n-1))]}"
     fi
     [ -n "$line" ] || exit 1
-    run "$(printf '%s' "$line" | awk '{print $1}')" ;;
+    run "$(printf '%s' "${line%%|*}" | awk '{print $1}')" ;;
   *) run "$@" ;;
 esac

@@ -25,4 +25,4 @@ case ":$PATH:" in
      echo "      export PATH=\"$TARGET:\$PATH\"" ;;
 esac
 
-echo "Done. Try: cc-session --help   |   ccron --help"
+echo "Done. Try: cc-tools   |   cc-threads   |   ccron --help"

@@ -3,3 +3,33 @@
 __pycache__/
 *.pyc
 .DS_Store
+
+# Local data and exports must never become release artifacts.
+.claude/
+sessions/
+transcripts/
+exports/
+output/
+*.json
+*.jsonl
+*.idx
+*.db
+*.sqlite*
+*.log
+*.pid
+*.pem
+*.key
+.env
+.env.*
+
+# Generated files and development dependencies.
+__pycache__/
+*.py[cod]
+.DS_Store
+._*
+.venv/
+node_modules/
+coverage/
+.playwright-cli/
+*.zip
+*.tar.gz

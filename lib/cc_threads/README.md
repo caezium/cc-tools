@@ -1,0 +1,89 @@
+# Thread Library
+
+A local, read-only viewer for Claude desktop's saved **Code** threads. No Claude login, subscription, network connection, or Python packages are required. Requires Python 3.10 or later; it uses only the standard library. The web interface has no external scripts, fonts, analytics, or model calls.
+
+Read the history already on your Mac, keep archived and deleted work out of the active list, and take selected conversations to Codex or T3 using a handoff or export.
+
+This is an independent project, not an Anthropic product or a modification of Claude Desktop. See [implementation provenance](PROVENANCE.md).
+
+## Install
+
+Clone the repository or download its source archive, then open the viewer:
+
+```sh
+git clone https://github.com/caezium/cc-tools.git
+cd cc-tools
+./install.sh
+cc-threads serve
+```
+
+The default storage locations and direct app launches target macOS. The reader and tests can use a copied local dataset on other systems through `--session-root` and `--projects-root`; there is no automatic Windows or Linux desktop discovery.
+
+## Open it
+
+Run `cc-threads` or choose it from `cc-tools`. Keep its Terminal window open while browsing; Control-C stops the viewer. If the browser does not open, use the local URL printed in Terminal. A source checkout can also run `./bin/cc-threads` without installation.
+
+Search titles, folders, and the visible user/assistant conversation text. Results arrive progressively with matching excerpts; changing the query cancels the old search. Search data is cached only in memory while the viewer runs. Archived, deleted, unreadable, and orphaned entries are excluded. Search does not include hidden reasoning, tool output, or injected context.
+
+Filter by project or sort the results. **Find in this conversation** narrows the selected thread to matching messages. **Tools & context** includes saved tool calls, results, and injected context in the reader; the conversation filter also searches those blocks while the toggle is on. Long conversations initially show the latest 60 matching messages. Command-K focuses the main search.
+
+## Review and continue
+
+Choose **Review & continue** to inspect the exact handoff and optionally add a request. The handoff contains source paths, a command to recheck active status, and recent conversation excerpts. It is not a full native session import. A changed conversation requires a refreshed preview; an archived or deleted source cannot be continued through the viewer.
+
+- **Copy handoff** rechecks the preview and copies its contents for you to paste into another conversation.
+- **Open draft in T3** opens the installed desktop app through its local `t3code://new` prompt link. The draft points to a private local handoff file. Select **this computer and the correct project** in T3 before pressing Send; a different machine cannot read that file. T3 does not start the agent automatically. A recent T3 Code version with prompt-link support is required.
+- **Start Codex in Terminal** opens the installed Codex CLI in the original project folder. It starts an interactive session with the handoff request, using your existing model and permission settings. The launcher rechecks active status and preview freshness immediately before starting Codex.
+
+Direct app launch currently supports macOS. The relevant app must be installed; Codex must be on the viewer's PATH. Launching saves the reviewed Markdown in a new `cc-threads-handoff-*` temporary directory, readable only by your OS user. The path is shown after launch. Keep it until the receiving agent has read it, then delete that directory when you no longer need the snapshot. Launch errors remove the newly prepared files. Successful launches retain them; no background process deletes your handoff while an agent may still need it.
+
+The new agent receives a status-recheck instruction before reading the snapshot. As with any export, the viewer cannot revoke copied context or control an agent after handoff. Claude's data and project files are not changed by the viewer; work performed later by the agent follows that app's permissions.
+
+**Export Markdown** downloads the saved visible conversation and tool history; images are marked. **Export JSON** also preserves locally embedded images. These are portable exports, not native Codex or T3 database imports. Browser downloads normally go to Downloads. Hidden reasoning, API request logs, and desktop settings are omitted; missing transcripts and incomplete records are reported.
+
+Handoffs and exports are not automatically redacted: messages, tool output, paths, and images can contain private information. Review the preview or file before transferring it. See [security and privacy](../../SECURITY.md).
+
+## Thread status
+
+The list starts from current desktop metadata, not the raw transcript directory. A record must explicitly be unarchived, absent from the archive index, and free of matching deletion tombstones. Removed or unreadable records and orphaned transcripts are excluded. This is intentionally conservative when desktop metadata is incomplete.
+
+The viewer refreshes status every 30 seconds while visible and when you return to the window. **Refresh** also reloads an open conversation. Opening or exporting a thread rechecks its current status, including after parsing its transcript; archived or deleted threads cannot be exported. A file already downloaded or text already copied is a snapshot and cannot be recalled if you later archive the source.
+
+It reads these locations:
+
+```
+~/Library/Application Support/Claude/claude-code-sessions/
+~/.claude/projects/
+```
+
+Only locally saved Claude desktop Code sessions are supported. Claude web chats, Cowork, and server-only history are outside this viewer. If several account directories exist on this Mac, active local Code records from each are included. It does not contact Anthropic.
+
+## Command line
+
+```sh
+cc-threads serve
+cc-threads serve --no-open
+cc-threads list
+cc-threads export THREAD_ID --format markdown --output conversation.md
+cc-threads export THREAD_ID --format json --output conversation.json
+python3 -m unittest discover -s lib/cc_threads -v
+node --test lib/cc_threads/test_web.cjs
+```
+
+`THREAD_ID` is the viewer ID returned by `list`. For another local backup, put `--session-root PATH --projects-root PATH` before the command. Each server listens only on an automatically assigned loopback port. Its API requires the per-launch key supplied to the opened browser.
+
+Node.js 18 or newer is needed only for the frontend regression tests. Running the viewer requires Python and a modern browser, with no package installation.
+
+## Limitations
+
+- The local desktop metadata format is undocumented and can change. The viewer excludes records whose active state it cannot verify.
+- Conversation conversion is best-effort. It follows the latest recorded message branch and retains linked compacted history when available; missing ancestors are reported.
+- Markdown rendering is intentionally limited. Tables, nested lists, and agent-specific attachments may appear as plain text or placeholders.
+- A portable JSON export is not a native Codex or T3 session import. A copied handoff references the current machine's files.
+- This project does not recover deleted conversations, unlock Claude features, or synchronize with an account. Explicit launch actions open your installed agent apps; the viewer itself makes no model requests.
+
+## License and contributions
+
+Thread Library is available under the [MIT License](LICENSE). The license covers this implementation, not third-party applications or the contents of your transcripts.
+
+For contributions, start with [CONTRIBUTING.md](../../CONTRIBUTING.md). Please use fictional transcripts when reporting format problems.

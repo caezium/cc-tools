@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""Open Thread Library, or list and export saved Claude desktop Code threads."""
+from pathlib import Path
+import runpy
+import sys
+
+if sys.version_info < (3, 10):
+    raise SystemExit("cc-threads requires Python 3.10 or newer.")
+
+app = Path(__file__).resolve().parent.parent / "lib" / "cc_threads" / "app.py"
+if not app.is_file():
+    raise SystemExit("Thread Library's files are missing. Reinstall cc-tools, including its lib folder.")
+sys.path.insert(0, str(app.parent))
+runpy.run_path(str(app), run_name="__main__")
