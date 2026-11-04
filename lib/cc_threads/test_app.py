@@ -216,7 +216,7 @@ class ViewerTests(unittest.TestCase):
         self.assertIn("outside the source", result.stderr)
         self.assertEqual(transcript.read_bytes(), before)
 
-    def test_custom_backup_handoff_command_can_export(self):
+    def test_custom_backup_handoff_command_reports_status_without_content(self):
         self.session()
         self.transcript()
         thread = self.store.thread(self.store.listing()["threads"][0]["id"])
@@ -224,7 +224,8 @@ class ViewerTests(unittest.TestCase):
         argv = shlex.split(next(line for line in handoff.splitlines() if line.startswith(shlex.quote(sys.executable) + " ")))
         result = subprocess.run(argv, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Fix the parser", result.stdout)
+        self.assertEqual(json.loads(result.stdout), {"id": thread["id"], "status": "active"})
+        self.assertNotIn("Fix the parser", result.stdout + result.stderr)
 
     def test_tool_output_and_images_survive_json_export(self):
         self.session()

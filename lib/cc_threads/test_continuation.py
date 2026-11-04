@@ -102,6 +102,9 @@ class ContinuationTests(unittest.TestCase):
         self.assertIn(str(handoff), prompt)
         self.assertIn(recheck_command(self.store.thread(key)), prompt)
         self.assertNotIn("Fix the parser", prompt)
+        self.assertIn("status-only check", prompt)
+        self.assertIn("not your own past reasoning or memory", prompt)
+        self.assertNotIn("--format markdown", prompt)
         with self.assertRaises(PreviewChanged):
             service.continue_in(key, preview["token"], "t3", "")
 
@@ -157,7 +160,17 @@ class ContinuationTests(unittest.TestCase):
                 events = [json.loads(line) for line in response]
             self.assertEqual(events[-1]["active_ids"], [key])
             with urlopen(Request(base + f"/api/thread/{key}/handoff", headers=headers), timeout=5) as response: preview = json.load(response)
-            data = {"token": preview["token"], "destination": "copy", "notes": ""}
+            self.assertFalse(preview["include_history"])
+            self.assertNotIn("The parser now handles empty input.", preview["text"])
+            with urlopen(Request(base + f"/api/thread/{key}/handoff?include_history=1", headers=headers), timeout=5) as response: with_history = json.load(response)
+            self.assertTrue(with_history["include_history"])
+            self.assertIn("The parser now handles empty input.", with_history["text"])
+            with self.assertRaises(HTTPError) as invalid:
+                urlopen(Request(base + f"/api/thread/{key}/handoff?include_history=yes", headers=headers), timeout=5)
+            self.assertEqual(invalid.exception.code, 400)
+            invalid.exception.close()
+            # The POST cannot turn a brief-only token into a history handoff.
+            data = {"token": preview["token"], "destination": "copy", "notes": "", "include_history": True}
             for extra in ({"Origin": "https://untrusted.example"}, {"X-Viewer-Key": "wrong"}):
                 with self.assertRaises(HTTPError) as error: post(data, extra)
                 self.assertEqual(error.exception.code, 403)

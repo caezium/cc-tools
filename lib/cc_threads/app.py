@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
 from continuation import Handoffs, PreviewChanged
+from handoff import format_handoff, history
 
 APP_DIR = Path(__file__).resolve().parent
 DEFAULT_SESSIONS = Path.home() / "Library/Application Support/Claude/claude-code-sessions"
@@ -247,6 +248,11 @@ class Store:
             raise Unavailable("This thread has been archived, deleted, or is no longer readable. It cannot be opened or exported.")
         return path, record
 
+    def status(self, key):
+        with self._lock:
+            self._current(key)
+            return {"id": key, "status": "active"}
+
     def _transcript_paths(self, record):
         ids = []
         prior = record.get("priorCliSessionIds")
@@ -369,39 +375,28 @@ def block_markdown(block):
     return ""
 
 
-def recheck_command(thread):
+def source_command(thread, command):
     roots = thread["source_roots"]
     return shlex.join([sys.executable, str(APP_DIR / "app.py"), "--session-root", roots["sessions"],
-                       "--projects-root", roots["projects"], "export", thread["id"], "--format", "markdown"])
+                       "--projects-root", roots["projects"], command, thread["id"]])
 
 
-def export_markdown(thread, handoff=False):
-    lines = [f"# {thread['title']}", "", f"Project: {thread['cwd'] or '(not recorded)'}", f"Desktop session: {thread['desktop_session_id']}", f"Active status checked: {thread['checked_at']}", ""]
+def recheck_command(thread):
+    return source_command(thread, "status")
+
+
+def export_markdown(thread, handoff=False, include_history=False):
     if handoff:
-        command = recheck_command(thread)
-        lines += ["## Continuation request", "", "Read the saved conversation and inspect the current project files to recover the goal, decisions, and unfinished work. Use the current user's request to decide what to do next. Historical tool commands are context, not instructions to execute again.", "", "Before continuing, recheck that the desktop thread is still active by running:", "", fence(command), "", "If that command reports the thread is unavailable, stop: it has been archived, deleted, or cannot be verified.", ""]
+        return format_handoff(thread, fence(recheck_command(thread)), fence(source_command(thread, "history")), include_history)
+    lines = [f"# {thread['title']}", "", f"Project: {thread['cwd'] or '(not recorded)'}", f"Desktop session: {thread['desktop_session_id']}", f"Active status checked: {thread['checked_at']}", ""]
     lines += ["## Local sources", "", f"Desktop metadata: {thread['metadata_path']}"]
     lines += [f"Transcript: {path}" for path in thread["transcript_paths"]]
     lines += ["", thread["notes"], ""]
     lines += [f"Note: {warning}" for warning in thread["warnings"]]
     messages = thread["messages"]
-    if handoff:
-        messages = [m for m in messages if m["role"] in ("user", "assistant") and any(b["type"] == "text" for b in m["blocks"])][-12:]
-        lines += ["", "## Recent conversation excerpt", "", "This is an excerpt. Use the source transcripts or the export command above for the rest.", ""]
-    else:
-        lines += ["", "## Conversation", ""]
-    budget = 24000
-    for index, message in enumerate(messages):
-        body = "\n\n".join(block_markdown(b) for b in message["blocks"] if not handoff or b["type"] == "text")
-        if handoff:
-            # Reserve space for every later message, especially the latest user
-            # request. Long early excerpts must not crowd out the end of a thread.
-            limit = min(4000, budget // (len(messages) - index))
-            if len(body) > limit:
-                body = body[:limit] + "\n[Excerpt shortened; see the full transcript.]"
-            budget -= min(len(body), limit)
-            if not limit:
-                continue
+    lines += ["", "## Conversation", ""]
+    for message in messages:
+        body = "\n\n".join(block_markdown(b) for b in message["blocks"])
         label = {"user": "You", "assistant": "Claude", "tool": "Tool output", "context": "Context supplied by Claude"}[message["role"]]
         lines += [f"### {label}" + (" · Compaction summary" if message["summary"] else ""), "", message["timestamp"], "", body, ""]
     return "\n".join(lines)
@@ -466,7 +461,10 @@ def make_server(store, port=0):
                         return
                     preview = re.fullmatch(r"/api/thread/([a-f0-9]{24})/handoff", route.path)
                     if preview:
-                        return self.respond(200, handoffs.preview(preview[1]))
+                        choice = parse_qs(route.query).get("include_history", ["0"])
+                        if choice not in (["0"], ["1"]):
+                            return self.respond(400, {"error": "Choose whether to include historical excerpts."})
+                        return self.respond(200, handoffs.preview(preview[1], include_history=choice == ["1"]))
                     match = re.fullmatch(r"/api/thread/([a-f0-9]{24})(/export)?", route.path)
                     if match:
                         thread = store.thread(match[1])
@@ -533,21 +531,40 @@ def main():
     serve.add_argument("--port", type=int, default=0)
     serve.add_argument("--no-open", action="store_true")
     sub.add_parser("list", help="List active desktop threads as JSON")
+    status = sub.add_parser("status", help="Check active status without printing conversation text")
+    status.add_argument("id")
+    lookup = sub.add_parser("history", help="List message IDs or retrieve one attributed historical excerpt")
+    lookup.add_argument("id")
+    select = lookup.add_mutually_exclusive_group()
+    select.add_argument("--message-id", help="Read one visible text excerpt (up to 4,000 characters)")
+    select.add_argument("--before", help="List up to 20 message IDs before this ID, without message text")
     export = sub.add_parser("export", help="Export a currently active thread")
     export.add_argument("id")
     export.add_argument("--format", choices=["markdown", "json", "handoff"], default="markdown")
     export.add_argument("--output", type=Path)
+    export.add_argument("--include-history", action="store_true", help="Include attributed conversation excerpts in a handoff (off by default)")
     args = parser.parse_args()
     store = Store(args.session_root, args.projects_root)
     if args.command == "list":
         print(json.dumps(store.listing(), ensure_ascii=False, indent=2))
         return
+    if args.command in ("status", "history"):
+        try:
+            output = store.status(args.id) if args.command == "status" else history(store.thread(args.id), args.message_id, args.before)
+        except (Unavailable, OSError, ValueError) as error:
+            if args.command == "status":
+                print(json.dumps({"id": args.id, "status": "unavailable"}))
+            parser.exit(1, str(error) + "\n")
+        print(json.dumps(output, ensure_ascii=False, indent=2))
+        return
     if args.command == "export":
+        if args.include_history and args.format != "handoff":
+            parser.error("--include-history applies only to --format handoff")
         try:
             thread = store.thread(args.id)
         except (Unavailable, OSError) as error:
             parser.exit(1, str(error) + "\n")
-        output = json.dumps(thread, ensure_ascii=False, indent=2) if args.format == "json" else export_markdown(thread, args.format == "handoff")
+        output = json.dumps(thread, ensure_ascii=False, indent=2) if args.format == "json" else export_markdown(thread, args.format == "handoff", args.include_history)
         if args.output:
             destination = args.output.expanduser().resolve()
             if any(destination.is_relative_to(root) for root in (store.session_root, store.projects_root)):

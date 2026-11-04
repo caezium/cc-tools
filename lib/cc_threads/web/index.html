@@ -172,19 +172,33 @@
         </form>
       </div>
       <p id="handoff-description">
-        Review the recent conversation and add what you want to do next. Your
-        Claude files stay unchanged.
+        Start with your own requests and current project. Previous model replies
+        are left out unless you choose to include them.
       </p>
       <label class="field-label" for="handoff-notes"
-        >What should happen next? <span>Optional</span></label
+        >Your task brief <span>Optional</span></label
       >
       <textarea
         id="handoff-notes"
-        rows="2"
+        rows="4"
         maxlength="8000"
-        placeholder="For example: continue the parser fix and run its tests."
+        placeholder="Your goal, constraints, decisions you approve, files to check, and unfinished work."
         autofocus
       ></textarea>
+      <label class="handoff-history" for="include-history">
+        <input
+          id="include-history"
+          type="checkbox"
+          aria-describedby="history-help"
+        />
+        Include historical conversation excerpts
+      </label>
+      <p id="history-help" class="handoff-help">
+        Off by default. Include up to 12 user/Claude messages as unverified
+        quotes. Compaction summaries, hidden reasoning, and tool output stay
+        out. The brief also provides a lookup for individual messages when
+        needed.
+      </p>
       <div class="preview-label">
         <label class="field-label" for="preview-text">Context to transfer</label
         ><button id="preview-refresh" type="button" class="text-button">

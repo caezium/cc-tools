@@ -8,7 +8,7 @@
 # Part of cc-tools: https://github.com/caezium/cc-tools
 set -euo pipefail
 
-VERSION="0.3.0"
+VERSION="0.4.0"
 
 # name|description  (names are the actual commands on PATH)
 TOOLS=(

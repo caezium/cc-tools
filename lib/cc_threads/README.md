@@ -29,7 +29,15 @@ Filter by project or sort the results. **Find in this conversation** narrows the
 
 ## Review and continue
 
-Choose **Review & continue** to inspect the exact handoff and optionally add a request. The handoff contains source paths, a command to recheck active status, and recent conversation excerpts. It is not a full native session import. A changed conversation requires a refreshed preview; an archived or deleted source cannot be continued through the viewer.
+Choose **Review & continue** to inspect the exact brief. **Your task brief** lets you add your current goal, constraints, decisions you approve, relevant files, and unfinished work. The default includes recorded project metadata and quotations of the first and latest two eligible user messages (up to 1,500 characters each). This is a deterministic selection, not an AI summary; it may omit intervening requirements, so review it before transferring.
+
+Previous assistant replies and marked compaction summaries are excluded by default. The viewer does not infer approved decisions, completed work, changed files, or passing tests from model assertions. The receiving model is asked to inspect current files and reproduce relevant checks. If the historical requests are ambiguous, it should ask for clarification rather than infer approval from a previous model's reply.
+
+**Include historical conversation excerpts** is off each time you open a new preview. Enabling it adds up to 12 recent eligible user/Claude messages as attributed JSON quotations, capped at 4,000 characters per message and 24,000 characters total. Compaction summaries, injected context, hidden reasoning, and tool output remain excluded. The preview token binds this choice to the exact content reviewed; changing the checkbox prepares a new preview.
+
+The brief includes a **status-only** command, which returns an ID and active/unavailable status without reading or printing transcripts. It also includes an on-demand history command: the index lists message IDs and speakers without message text, and a selected ID returns one attributed excerpt. These lookups recheck active status. The receiving model is told to consult history for a specific unresolved question rather than load the full conversation by default. These boundaries reduce automatic exposure to earlier conclusions; they do not guarantee that a model cannot be influenced by quoted history.
+
+This is not a full native session import. A changed conversation requires a refreshed preview; an archived or deleted source cannot be continued through the viewer.
 
 - **Copy handoff** rechecks the preview and copies its contents for you to paste into another conversation.
 - **Open draft in T3** opens the installed desktop app through its local `t3code://new` prompt link. The draft points to a private local handoff file. Select **this computer and the correct project** in T3 before pressing Send; a different machine cannot read that file. T3 does not start the agent automatically. A recent T3 Code version with prompt-link support is required.
@@ -64,6 +72,12 @@ Only locally saved Claude desktop Code sessions are supported. Claude web chats,
 cc-threads serve
 cc-threads serve --no-open
 cc-threads list
+cc-threads status THREAD_ID
+cc-threads history THREAD_ID
+cc-threads history THREAD_ID --message-id MESSAGE_ID
+cc-threads history THREAD_ID --before MESSAGE_ID
+cc-threads export THREAD_ID --format handoff --output brief.md
+cc-threads export THREAD_ID --format handoff --include-history --output brief-with-history.md
 cc-threads export THREAD_ID --format markdown --output conversation.md
 cc-threads export THREAD_ID --format json --output conversation.json
 python3 -m unittest discover -s lib/cc_threads -v
@@ -71,6 +85,8 @@ node --test lib/cc_threads/test_web.cjs
 ```
 
 `THREAD_ID` is the viewer ID returned by `list`. For another local backup, put `--session-root PATH --projects-root PATH` before the command. Each server listens only on an automatically assigned loopback port. Its API requires the per-launch key supplied to the opened browser.
+
+`history` returns at most 20 message IDs per page; use the returned `earlier_before` value with `--before` for older IDs. `--message-id` returns at most 4,000 text characters with a `truncated` flag. It is a bounded lookup, not a replacement for explicit full Markdown/JSON exports.
 
 Node.js 18 or newer is needed only for the frontend regression tests. Running the viewer requires Python and a modern browser, with no package installation.
 
