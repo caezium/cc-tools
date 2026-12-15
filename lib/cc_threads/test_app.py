@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -44,6 +45,158 @@ class ViewerTests(unittest.TestCase):
 
     def message(self, uid, parent, role, text):
         return {"uuid": uid, "parentUuid": parent, "type": role, "timestamp": "2026-10-30T10:00:00Z", "message": {"content": [{"type": "text", "text": text}]}}
+
+    def recovered(self, *transcripts, **overrides):
+        metadata = self.org / "local_local-000001.json"
+        data = {"isArchived": False, "title": "Recovered", "cwd": "/example", **overrides}
+        metadata.write_text(json.dumps(data))
+        key = self.store._key(metadata.resolve())
+        entry = {"metadata": hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest(),
+                 "transcripts": [[p.stem, hashlib.sha256(p.read_bytes()).hexdigest()] for p in transcripts]}
+        links = self.root / "links.json"
+        links.write_text(json.dumps({"v": 1, "records": {key: entry}}))
+        self.store = Store(self.sessions, self.projects, links_path=links)
+        return metadata, key
+
+    def test_installed_command_reads_private_links_across_launches(self):
+        transcript = self.transcript("local-000002", [{"type": "user", "message": {"content": "Check the parser"}}])
+        _, key = self.recovered(transcript)
+        sessions = self.root / "Library/Application Support/Claude/claude-code-sessions"
+        projects = self.root / ".claude/projects"
+        index = self.root / ".config/cc-tools/thread-links.json"
+        for path in (sessions, projects, index):
+            path.parent.mkdir(parents=True)
+        self.sessions.rename(sessions)
+        self.projects.rename(projects)
+        (self.root / "links.json").rename(index)
+        index.chmod(0o600)
+        original = index.read_bytes()
+
+        def launch(*args):
+            command = APP_DIR.parents[1] / "bin/cc-threads"
+            return subprocess.run([sys.executable, "-B", str(command), *args],
+                                  env={**os.environ, "HOME": str(self.root)}, capture_output=True, text=True)
+
+        listing = launch("list")
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        self.assertEqual([r["id"] for r in json.loads(listing.stdout)["threads"]], [key])
+        exported = launch("export", key, "--format", "json")
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.assertEqual(json.loads(exported.stdout)["messages"][0]["blocks"][0]["text"], "Check the parser")
+        self.assertNotEqual(launch("export", key, "--output", str(index)).returncode, 0)
+        self.assertEqual(index.read_bytes(), original)
+
+    def test_verified_redacted_history_rejects_a_same_number_decoy(self):
+        self.transcript("local-000001", [{"type": "user", "message": {"content": "Unrelated"}}])
+        records = [
+            {"type": "user", "message": {"content": "Find the parser"}},
+            {"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "PRIVATE-REASONING"},
+                                                            {"type": "text", "text": "Found it"}]}},
+            {"type": "user", "isSidechain": True, "message": {"content": "Sidechain"}},
+            {"type": "user", "isMeta": True, "message": {"content": "Context"}},
+        ]
+        transcript = self.transcript("local-000002", records)
+        path, key = self.recovered(transcript)
+        original = path.read_bytes(), transcript.read_bytes()
+        self.assertEqual(Store(self.sessions, self.projects).listing()["threads"], [])
+        self.assertEqual(parse_transcript(transcript)[0], [])
+        with patch("app.parse_transcript", side_effect=AssertionError):
+            self.assertEqual(self.store.status(key)["status"], "active")
+        thread = self.store.thread(key)
+        self.assertEqual([m["role"] for m in thread["messages"]], ["user", "assistant", "context"])
+        self.assertIn("file order", thread["warnings"][0])
+        for text in ("Unrelated", "Sidechain", "PRIVATE-REASONING"):
+            self.assertNotIn(text, json.dumps(thread))
+        self.assertEqual(thread["messages"], self.store.thread(key)["messages"])
+        self.assertEqual(list(self.store.search("parser"))[-1]["active_ids"], [key])
+        self.assertIn("Find the parser", export_markdown(thread, handoff=True))
+        self.assertEqual((path.read_bytes(), transcript.read_bytes()), original)
+
+    def test_recovered_prior_transcripts_keep_distinct_repeats(self):
+        text = {"type": "user", "timestamp": "2026-01-01", "message": {"content": "Again"}}
+        prior = self.transcript("local-000002", [text, text])
+        current = self.transcript("local-000003", [text, {"type": "assistant", "message": {"content": "Done"}}])
+        _, key = self.recovered(prior, current)
+        thread = self.store.thread(key)
+        self.assertEqual([m["role"] for m in thread["messages"]], ["user", "user", "assistant"])
+        self.assertEqual(len(thread["warnings"]), 1)
+        (self.org / "deleted_local-000002").touch()
+        with self.assertRaises(Unavailable):
+            self.store.thread(key)
+
+    def test_redacted_metadata_alone_never_links_by_filename(self):
+        self.transcript("local-000001")
+        _, key = self.recovered()
+        self.assertFalse(self.store.listing()["threads"][0]["has_transcript_id"])
+        self.assertEqual(self.store.thread(key)["messages"], [])
+        for invalid in ({"sessionId": None}, {"sessionId": "different"}, {"cliSessionId": "wrong"},
+                        {"isArchived": None}, {"isArchived": True}):
+            self.recovered(**invalid)
+            self.assertEqual(self.store.listing()["threads"], [])
+
+    def test_superseded_copy_cannot_revive_an_archived_thread(self):
+        current, key = self.recovered()
+        older = self.sessions / "earlier" / "org" / current.name
+        older.parent.mkdir(parents=True)
+        older.write_bytes(current.read_bytes())
+        links = self.root / "links.json"
+        data = json.loads(links.read_text())
+        data["superseded"] = [self.store._key(older.resolve())]
+        links.write_text(json.dumps(data))
+        store = Store(self.sessions, self.projects, links_path=links)
+        self.assertEqual(store.listing()["counts"], {"active": 1, "superseded": 1})
+        current.write_text(json.dumps({"isArchived": True}))
+        self.assertEqual(store.listing()["threads"], [])
+        with self.assertRaises(Unavailable):
+            store.status(key)
+
+    def test_recovery_requires_current_matching_metadata_and_archive_state(self):
+        source = self.transcript("local-000002", [{"type": "user", "message": {"content": "Hello"}}])
+        path, key = self.recovered(source)
+        self.store.thread(key)
+        index = self.org / "archived-sessions.idx"
+        index.write_text(json.dumps({"v": 1, "archived": [path.stem]}))
+        with self.assertRaises(Unavailable):
+            self.store.thread(key)
+        index.unlink()
+        other = self.org.parent / "other"
+        other.mkdir()
+        tombstone = other / "deleted_local-000002"
+        tombstone.touch()
+        with self.assertRaises(Unavailable):
+            self.store.status(key)
+        tombstone.unlink()
+        path.write_text(path.read_text().replace("Recovered", "Different"))
+        with self.assertRaises(Unavailable):
+            self.store.thread(key)
+
+    def test_recovery_rejects_changed_or_ambiguous_sources_even_after_search(self):
+        source = self.transcript("local-000002", [{"type": "user", "message": {"content": "Hello"}}])
+        _, key = self.recovered(source)
+        self.assertEqual(list(self.store.search("Hello"))[-1]["active_ids"], [key])
+        duplicate = self.projects / "other" / source.name
+        duplicate.parent.mkdir()
+        duplicate.write_bytes(source.read_bytes())
+        with self.assertRaises(Unavailable):
+            self.store.thread(key)
+        duplicate.unlink()
+        before = source.stat()
+        source.write_text(source.read_text().replace("Hello", "Other"))
+        os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+        with self.assertRaises(Unavailable):
+            self.store.thread(key)
+        self.assertEqual(list(self.store.search("Hello"))[-1]["active_ids"], [])
+
+    def test_malformed_recovery_file_never_opens_orphans_or_breaks_native_threads(self):
+        self.session()
+        _, key = self.recovered(self.transcript("local-000002"))
+        links = self.root / "links.json"
+        for content in ("{", "[]", '{"v":1,"records":[]}', links.read_text().replace("local-000002", "../elsewhere")):
+            links.write_text(content)
+            store = Store(self.sessions, self.projects, links_path=links)
+            self.assertEqual([t["title"] for t in store.listing()["threads"]], ["active"])
+            with self.assertRaises(Unavailable):
+                store.thread(key)
 
     def test_only_current_active_desktop_records_are_listed(self):
         self.session()

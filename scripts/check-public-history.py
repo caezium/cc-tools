@@ -29,7 +29,8 @@ def check(repo="."):
                 pass
         if re.search(r"/Users/(?!example(?:/|\b))[A-Za-z0-9_.-]+", data):
             reasons.append("personal home path")
-        if path and (PurePosixPath(path).suffix in {".jsonl", ".sqlite", ".db", ".pem", ".key", ".asar"} or ".claude/" in path):
+        if path and (PurePosixPath(path).suffix in {".jsonl", ".sqlite", ".db", ".pem", ".key", ".asar"}
+                     or PurePosixPath(path).name == "thread-links.json" or ".claude/" in path):
             reasons.append("local data or private artifact")
         for reason in sorted(set(reasons)):
             findings.append(f"{oid[:12]} {path or kind}: {reason}")

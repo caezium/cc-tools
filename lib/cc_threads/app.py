@@ -25,6 +25,7 @@ from handoff import format_handoff, history
 APP_DIR = Path(__file__).resolve().parent
 DEFAULT_SESSIONS = Path.home() / "Library/Application Support/Claude/claude-code-sessions"
 DEFAULT_PROJECTS = Path.home() / ".claude/projects"
+DEFAULT_LINKS = Path.home() / ".config/cc-tools/thread-links.json"
 
 
 class Unavailable(Exception):
@@ -79,18 +80,51 @@ def blocks_from(content):
     return blocks
 
 
-def parse_transcript(path):
-    """Follow the latest primary message's parent chain, retaining compacted history."""
+def visible_message(record):
+    message = record.get("message")
+    if record.get("type") not in ("user", "assistant") or not isinstance(message, dict):
+        return None
+    blocks = blocks_from(message.get("content", []))
+    if not blocks:
+        return None
+    role = record["type"]
+    if all(b["type"] == "tool_result" for b in blocks):
+        role = "tool"
+    elif record.get("isMeta") and role == "user":
+        role = "context"
+    return {"role": role, "timestamp": as_text(record.get("timestamp")), "blocks": blocks,
+            "summary": bool(record.get("isCompactSummary"))}
+
+
+def parse_transcript(path, *, expected_digest=None):
+    """Follow the latest primary branch, or read a verified ID-free copy in file order."""
     nodes, order, messages, warnings = {}, [], {}, []
     malformed = 0
+    digest = hashlib.sha256() if expected_digest else None
+    occurrences = Counter()
     with path.open("rb") as stream:
         for line in stream:
+            if digest:
+                digest.update(line)
             try:
                 record = json.loads(line)
             except (ValueError, UnicodeError):
                 malformed += 1
                 continue
             if not isinstance(record, dict) or record.get("isSidechain"):
+                continue
+            if digest:
+                message = visible_message(record)
+                if not message:
+                    continue
+                if any(field in record for field in ("uuid", "parentUuid", "logicalParentUuid", "sessionId")):
+                    raise Unavailable("This transcript is no longer in the expected redacted format.")
+                # A resumed transcript can contain a copy of its predecessor.
+                # Match identical visible messages across files, keeping repeats within one file.
+                fingerprint = hashlib.sha256(json.dumps(message, sort_keys=True).encode()).hexdigest()[:24]
+                occurrences[fingerprint] += 1
+                uid = f"saved-{fingerprint}-{occurrences[fingerprint]}"
+                messages[uid] = {"id": uid, **message}
                 continue
             uid = record.get("uuid")
             if not isinstance(uid, str):
@@ -106,21 +140,17 @@ def parse_transcript(path):
                 "logical_parent": record.get("logicalParentUuid"),
                 "compact": record.get("subtype") == "compact_boundary",
             }
-            message = record.get("message", {})
-            if record.get("type") in ("user", "assistant") and isinstance(message, dict):
-                blocks = blocks_from(message.get("content", []))
-                if blocks:
-                    only_tools = all(b["type"] == "tool_result" for b in blocks)
-                    role = "tool" if only_tools else "context" if record.get("isMeta") and record["type"] == "user" else record["type"]
-                    messages[uid] = {
-                        "id": uid, "role": role,
-                        "timestamp": as_text(record.get("timestamp")), "blocks": blocks,
-                        "summary": bool(record.get("isCompactSummary")),
-                    }
+            message = visible_message(record)
+            if message:
+                messages[uid] = {"id": uid, **message}
+    if digest:
+        if digest.hexdigest() != expected_digest:
+            raise Unavailable("The saved transcript has changed. Its link to this thread cannot be verified.")
+        warnings.append("Original message links are missing. Messages appear in saved file order and may include earlier branches.")
     if malformed:
         warnings.append(f"Skipped {malformed} incomplete or invalid transcript record(s). A running Claude session may still be writing.")
-    if not messages:
-        return [], warnings
+    if digest or not messages:
+        return list(messages.values()), warnings
     leaf = next(uid for uid in reversed(order) if uid in messages)
     positions = {uid: i for i, uid in enumerate(order)}
     selected, cursor, gap = set(), leaf, False
@@ -141,10 +171,44 @@ def parse_transcript(path):
     return [messages[uid] for uid in order if uid in selected and uid in messages], warnings
 
 
+def recovery_links(path):
+    """Read optional, locally verified links without scanning or modifying Claude's files."""
+    if path is None:
+        return {}, set()
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 4 * 1024 * 1024:
+            return {}, set()
+        data = json.loads(path.read_bytes())
+        if not isinstance(data, dict) or data.get("v") != 1 or not isinstance(data.get("records"), dict):
+            return {}, set()
+        links = {}
+        for key, entry in data["records"].items():
+            if not isinstance(entry, dict) or not re.fullmatch(r"[a-f0-9]{64}", as_text(entry.get("metadata"))):
+                continue
+            parts = entry.get("transcripts")
+            if not isinstance(parts, list) or not all(
+                isinstance(pair, list) and len(pair) == 2
+                and re.fullmatch(r"local-[0-9]{6}", as_text(pair[0]))
+                and re.fullmatch(r"[a-f0-9]{64}", as_text(pair[1])) for pair in parts
+            ):
+                continue
+            digests = dict(parts)
+            if len(digests) == len(parts):
+                links[key] = entry["metadata"], digests
+        older = data.get("superseded", [])
+        return links, set(older) if isinstance(older, list) and all(isinstance(k, str) for k in older) else set()
+    except (OSError, ValueError, RecursionError):
+        return {}, set()
+
+
 class Store:
-    def __init__(self, session_root=DEFAULT_SESSIONS, projects_root=DEFAULT_PROJECTS):
+    def __init__(self, session_root=DEFAULT_SESSIONS, projects_root=DEFAULT_PROJECTS, *, links_path=None):
         self.session_root = Path(session_root).expanduser().resolve()
         self.projects_root = Path(projects_root).expanduser().resolve()
+        if links_path is None and (self.session_root, self.projects_root) == (DEFAULT_SESSIONS.resolve(), DEFAULT_PROJECTS.resolve()):
+            links_path = DEFAULT_LINKS
+        self._links, self._superseded = recovery_links(links_path)
         self._json_cache, self._transcript_cache = {}, OrderedDict()
         self._records = {}
         self._search_cache = OrderedDict()
@@ -171,6 +235,23 @@ class Store:
     def _key(self, path):
         return hashlib.sha256(str(path.relative_to(self.session_root)).encode()).hexdigest()[:24]
 
+    def _session(self, path, fresh=False):
+        record = self._json(path, fresh=fresh)
+        if (not isinstance(record, dict) or record.get("isArchived") is not False
+                or not re.fullmatch(r"local_local-[0-9]{6}", path.stem)
+                or any(k in record for k in ("sessionId", "cliSessionId", "priorCliSessionIds", "unarchivedCliSessionId"))):
+            return record, {}
+        # Desktop and CLI aliases are assigned independently. Equal numbers are
+        # not evidence of a link. Only accept an exact, previously checked record.
+        link = self._links.get(self._key(path))
+        if not link or hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest() != link[0]:
+            return record, {}
+        ids = list(link[1])
+        record = {**record, "sessionId": path.stem}
+        if ids:
+            record.update(cliSessionId=ids[-1], priorCliSessionIds=ids[:-1])
+        return record, link[1]
+
     def _eligibility(self, path, record, fresh=False):
         if not isinstance(record, dict) or record.get("isArchived") is not False:
             return "archived" if isinstance(record, dict) and record.get("isArchived") else "unreadable"
@@ -181,6 +262,8 @@ class Store:
         for field in ("cliSessionId", "unarchivedCliSessionId"):
             if isinstance(record.get(field), str):
                 ids.add(record[field])
+        if isinstance(record.get("priorCliSessionIds"), list):
+            ids.update(value for value in record["priorCliSessionIds"] if isinstance(value, str))
         # Desktop deletion tombstones are scoped to the account, across orgs.
         account = path.parent.parent
         for org in account.iterdir():
@@ -206,7 +289,8 @@ class Store:
             "updated": iso_time(record.get("lastActivityAt")),
             "created": iso_time(record.get("createdAt")), "model": as_text(record.get("model")),
             "turns": record.get("completedTurns") if type(record.get("completedTurns")) is int else 0,
-            "has_transcript_id": bool(record.get("cliSessionId")), "status": "active",
+            "has_transcript_id": any(record.get(k) for k in ("cliSessionId", "unarchivedCliSessionId", "priorCliSessionIds")),
+            "status": "active",
         }
 
     def listing(self):
@@ -216,7 +300,11 @@ class Store:
             if not self.session_root.is_dir():
                 warnings.append(f"Claude desktop's local Code session folder was not found: {self.session_root}")
             for path in self.session_root.glob("*/*/local_*.json"):
-                record = self._json(path)
+                record, _ = self._session(path)
+                if (isinstance(record, dict) and record.get("isArchived") is False
+                        and "sessionId" not in record and self._key(path) in self._superseded):
+                    counts["superseded"] += 1
+                    continue
                 try:
                     status = self._eligibility(path, record)
                 except OSError:
@@ -239,21 +327,21 @@ class Store:
             path = self._records.get(key)
         if path is None:
             raise Unavailable("This thread is no longer in the active desktop list. Refresh to choose another thread.")
-        record = self._json(path, fresh=True)
+        record, digests = self._session(path, fresh=True)
         try:
             status = self._eligibility(path, record, fresh=True)
         except OSError:
             status = "unreadable"
         if status != "active":
             raise Unavailable("This thread has been archived, deleted, or is no longer readable. It cannot be opened or exported.")
-        return path, record
+        return path, record, digests
 
     def status(self, key):
         with self._lock:
             self._current(key)
             return {"id": key, "status": "active"}
 
-    def _transcript_paths(self, record):
+    def _transcript_paths(self, record, digests):
         ids = []
         prior = record.get("priorCliSessionIds")
         prior = prior if isinstance(prior, list) else []
@@ -267,22 +355,28 @@ class Store:
                 if candidate.is_file() and candidate.resolve().is_relative_to(self.projects_root):
                     candidates.append(candidate)
             if candidates:
+                if digests and (len(candidates) != 1 or candidates[0].resolve() != candidates[0]):
+                    raise Unavailable("The recovered transcript path is ambiguous.")
                 paths.append(max(candidates, key=lambda p: p.stat().st_mtime_ns))
             else:
                 missing.append(sid)
         return paths, missing
 
+    @staticmethod
+    def _signature(path, digests):
+        info = path.stat()
+        return (str(path), info.st_mtime_ns, info.st_ctime_ns, info.st_ino, info.st_size, digests.get(path.stem))
+
     def thread(self, key):
         with self._lock:
-            metadata_path, record = self._current(key)
-            paths, missing = self._transcript_paths(record)
+            metadata_path, record, digests = self._current(key)
+            paths, missing = self._transcript_paths(record, digests)
             messages, warnings, seen = [], [], set()
             for path in paths:
-                stat = path.stat()
-                signature = (str(path), stat.st_mtime_ns, stat.st_size)
+                signature = self._signature(path, digests)
                 parsed = self._transcript_cache.get(signature)
                 if parsed is None:
-                    parsed = parse_transcript(path)
+                    parsed = parse_transcript(path, expected_digest=digests[path.stem]) if digests else parse_transcript(path)
                     self._transcript_cache[signature] = parsed
                     while len(self._transcript_cache) > 4:
                         self._transcript_cache.popitem(last=False)
@@ -290,13 +384,14 @@ class Store:
                     if message["id"] not in seen:
                         messages.append(message)
                         seen.add(message["id"])
-                warnings.extend(parsed[1])
+                warnings.extend(w for w in parsed[1] if w not in warnings)
             if missing:
                 warnings.append(f"{len(missing)} referenced transcript(s) are missing locally. This export may be incomplete.")
             if not paths:
                 warnings.append("This desktop entry has no readable local transcript. It may be empty, remote, or its transcript may have been removed.")
             # A thread can be dismissed while a large transcript is being read.
-            self._current(key)
+            if self._current(key)[2] != digests:
+                raise Unavailable("The source changed while the thread was being read. Refresh the list.")
             return {
                 **self._summary(metadata_path, record), "messages": messages,
                 "warnings": warnings, "transcript_paths": [str(p) for p in paths],
@@ -315,9 +410,9 @@ class Store:
             match = None
             try:
                 with self._lock:
-                    _, record = self._current(row["id"])
-                    paths, missing = self._transcript_paths(record)
-                    signature = (tuple((str(p), p.stat().st_mtime_ns, p.stat().st_size) for p in paths), tuple(missing))
+                    _, record, digests = self._current(row["id"])
+                    paths, missing = self._transcript_paths(record, digests)
+                    signature = (tuple(self._signature(p, digests) for p in paths), tuple(missing))
                     cached = self._search_cache.get(row["id"])
                     if cached and cached[0] == signature:
                         texts = cached[1]
@@ -569,6 +664,10 @@ def main():
             destination = args.output.expanduser().resolve()
             if any(destination.is_relative_to(root) for root in (store.session_root, store.projects_root)):
                 parser.exit(1, "Choose an export destination outside the source session and transcript folders.\n")
+            if destination == DEFAULT_LINKS.resolve() or (
+                destination.exists() and DEFAULT_LINKS.is_file() and destination.samefile(DEFAULT_LINKS)
+            ):
+                parser.exit(1, "Choose an export destination other than the private thread index.\n")
             destination.write_text(output, encoding="utf-8")
         else:
             print(output)

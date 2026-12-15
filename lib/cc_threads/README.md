@@ -66,6 +66,12 @@ It reads these locations:
 
 Only locally saved Claude desktop Code sessions are supported. Claude web chats, Cowork, and server-only history are outside this viewer. If several account directories exist on this Mac, active local Code records from each are included. It does not contact Anthropic.
 
+### Redacted copies
+
+If your local copies have had their session IDs removed, keep the matching private index at `~/.config/cc-tools/thread-links.json` across upgrades. The viewer reads this optional file only for the default source folders. It never writes it or guesses links from matching filenames. A fresh installation alone cannot reconstruct missing links.
+
+The index contains local aliases and file fingerprints. Keep it private. The viewer checks the metadata and transcript against the index and still enforces archive and deletion markers. An entry labeled **No linked transcript** has no verified message source. When message links are missing, the viewer shows saved file order and warns that earlier branches may appear.
+
 ## Command line
 
 ```sh
